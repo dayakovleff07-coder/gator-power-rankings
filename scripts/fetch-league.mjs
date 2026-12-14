@@ -76,7 +76,31 @@ const ownerName = t => {
   if (m.firstName) return `${m.firstName}${m.lastName ? ' ' + m.lastName[0] + '.' : ''}`;
   return m.displayName || '';
 };
-const side = s => s ? { teamId: s.teamId, totalPoints: s.totalPoints } : undefined;
+// Live scoring for the week in progress (separate request so the main pull never depends on it).
+const live = new Map();
+try {
+  const lr = await get(`${BASE}?view=mScoreboard`, 2);
+  if (lr.ok) {
+    let ld = await lr.json();
+    if (Array.isArray(ld)) ld = ld[0];
+    for (const m of (ld && ld.schedule) || []) {
+      for (const sd of [m.home, m.away]) {
+        if (sd && (sd.totalPointsLive !== undefined || sd.totalProjectedPointsLive !== undefined)) {
+          live.set(`${m.id}:${sd.teamId}`, { live: sd.totalPointsLive, proj: sd.totalProjectedPointsLive });
+        }
+      }
+    }
+  }
+} catch { /* live scores are optional */ }
+const side = (s, m) => {
+  if (!s) return undefined;
+  const o = { teamId: s.teamId, totalPoints: s.totalPoints };
+  const l = live.get(`${m.id}:${s.teamId}`) || {};
+  const lv = s.totalPointsLive !== undefined ? s.totalPointsLive : l.live;
+  if (lv !== undefined) o.totalPointsLive = lv;
+  if (l.proj !== undefined) o.totalProjectedPointsLive = l.proj;
+  return o;
+};
 const s = data.settings || {};
 const out = {
   fetchedAt: new Date().toISOString(),
@@ -96,17 +120,27 @@ const out = {
       size: s.size,
       scheduleSettings: s.scheduleSettings ? {
         matchupPeriodCount: s.scheduleSettings.matchupPeriodCount,
-        playoffTeamCount: s.scheduleSettings.playoffTeamCount
+        playoffTeamCount: s.scheduleSettings.playoffTeamCount,
+        playoffSeedingRule: s.scheduleSettings.playoffSeedingRule,
+        playoffSeedingRuleBy: s.scheduleSettings.playoffSeedingRuleBy,
+        playoffMatchupPeriodLength: s.scheduleSettings.playoffMatchupPeriodLength,
+        divisions: (s.scheduleSettings.divisions || []).map(d => ({ id: d.id, name: d.name, size: d.size }))
+      } : {},
+      scoringSettings: s.scoringSettings ? {
+        matchupTieRule: s.scoringSettings.matchupTieRule,
+        playoffMatchupTieRule: s.scoringSettings.playoffMatchupTieRule
       } : {}
     },
     teams: data.teams.map(t => ({
       id: t.id, abbrev: t.abbrev, name: t.name, location: t.location, nickname: t.nickname,
       ownerName: ownerName(t),
+      divisionId: t.divisionId, playoffSeed: t.playoffSeed,
+      currentProjectedRank: t.currentProjectedRank, rankCalculatedFinal: t.rankCalculatedFinal,
       record: t.record && t.record.overall ? { overall: t.record.overall } : undefined
     })),
     schedule: data.schedule.map(m => ({
       id: m.id, matchupPeriodId: m.matchupPeriodId, winner: m.winner, playoffTierType: m.playoffTierType,
-      home: side(m.home), away: side(m.away)
+      home: side(m.home, m), away: side(m.away, m)
     }))
   }
 };
@@ -116,3 +150,15 @@ await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, JSON.stringify(out));
 console.log(`${s.name || 'League'} (${LEAGUE_ID}, ${SEASON}): ${out.espn.teams.length} teams, ` +
   `${done.size} week(s) with final results. Wrote ${OUT}`);
+
+// Standings snapshot in the run log: records, seeds and the week in progress.
+const cur = out.espn.status.currentMatchupPeriod;
+console.log('STANDINGS_SNAPSHOT ' + JSON.stringify({
+  at: out.fetchedAt, status: out.espn.status, settings: out.espn.settings,
+  teams: out.espn.teams.map(t => {
+    const o = (t.record && t.record.overall) || {};
+    return { id: t.id, name: t.name, div: t.divisionId, seed: t.playoffSeed, projRank: t.currentProjectedRank,
+      w: o.wins, l: o.losses, t: o.ties, pf: o.pointsFor, pa: o.pointsAgainst };
+  }),
+  current: out.espn.schedule.filter(m => m.matchupPeriodId >= cur - 1)
+}));
